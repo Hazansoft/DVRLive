@@ -29,7 +29,8 @@ public class RecorderService extends LifecycleService {
     private Recording recording;
     private boolean loading, active, stopping, destroyed;
     private final Handler mainHandler=new Handler(Looper.getMainLooper());
-    private long sessionId;
+    private long sessionId, cameraAttempt;
+    private Runnable cameraTimeout;
     private String recoveryNotice;
     private final Runnable stopTimeout=()->{
         if(active && stopping && !destroyed) recoverCamera("Finalisation trop longue. La dernière vidéo peut être incomplète.");
@@ -45,7 +46,18 @@ public class RecorderService extends LifecycleService {
     public boolean ready(){return capture!=null && !active;}
     public boolean isStopping(){return stopping;}
     public boolean canRetry(){return !active && !loading && !destroyed && capture==null;}
-    public void retryCamera(){if(canRetry()){status="Relance de la caméra…";initCamera();}}
+    public void retryCamera(){if(canRetry())resetCamera();}
+    public void resetCamera(){
+        if(active||destroyed)return;
+        clearCameraTimeout();cameraAttempt++;loading=false;
+        unbindCamera();status="Relance de la caméra…";initCamera();
+    }
+    private void clearCameraTimeout(){if(cameraTimeout!=null){mainHandler.removeCallbacks(cameraTimeout);cameraTimeout=null;}}
+    private void unbindCamera(){
+        try{if(provider!=null){if(preview!=null)provider.unbind(preview);if(capture!=null)provider.unbind(capture);}}
+        catch(RuntimeException ignored){}
+        preview=null;capture=null;
+    }
     public String status(){return status;}
     public void attach(Preview.SurfaceProvider s){
         surface=s;
@@ -59,10 +71,18 @@ public class RecorderService extends LifecycleService {
     private void initCamera(){
         if(capture!=null || loading || destroyed) return;
         loading=true;
+        final long attempt=++cameraAttempt;
+        cameraTimeout=()->{
+            if(destroyed||attempt!=cameraAttempt||!loading)return;
+            cameraAttempt++;loading=false;cameraTimeout=null;
+            unbindCamera();status="Caméra sans réponse. Appuyez sur Réinitialiser la caméra.";
+            if(active)finishSession(status);
+        };
+        mainHandler.postDelayed(cameraTimeout,10_000);
         var future=ProcessCameraProvider.getInstance(this);
         future.addListener(()->{
-            loading=false;
-            if(destroyed) return;
+            if(destroyed||attempt!=cameraAttempt) return;
+            clearCameraTimeout();loading=false;
             try{
                 provider=future.get();
                 preview=new Preview.Builder().build();
@@ -70,13 +90,17 @@ public class RecorderService extends LifecycleService {
                 Recorder recorder=new Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build();
                 capture=VideoCapture.withOutput(recorder);
                 CameraSelector selector=provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)?CameraSelector.DEFAULT_BACK_CAMERA:CameraSelector.DEFAULT_FRONT_CAMERA;
-                provider.bindToLifecycle(this,selector,preview,capture);
+                Camera camera=provider.bindToLifecycle(this,selector,preview,capture);
+                camera.getCameraInfo().getCameraState().observe(this,state->{
+                    if(destroyed||attempt!=cameraAttempt||active)return;
+                    if(state.getError()!=null){status="Caméra : erreur "+state.getError().getCode()+". Réinitialisez la caméra si l’image reste noire.";}
+                });
                 if(active) begin(); else {
                     status=recoveryNotice==null?"Caméra prête.":recoveryNotice+" Caméra prête.";
                     recoveryNotice=null;
                 }
             }catch(Exception e){
-                capture=null; status="Caméra indisponible : "+e.getClass().getSimpleName();
+                unbindCamera(); status="Caméra indisponible : "+e.getClass().getSimpleName();
                 if(active) finishSession(status);
             }
         },ContextCompat.getMainExecutor(this));
@@ -202,6 +226,7 @@ public class RecorderService extends LifecycleService {
     }
     @Override public void onDestroy(){
         destroyed=true;
+        cameraAttempt++;clearCameraTimeout();
         mainHandler.removeCallbacks(stopTimeout);
         if(recording!=null){try{recording.close();}catch(RuntimeException ignored){}recording=null;}
         releaseWake();

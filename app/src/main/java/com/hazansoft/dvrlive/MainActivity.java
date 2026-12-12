@@ -17,13 +17,15 @@ public class MainActivity extends ComponentActivity {
     private PreviewView preview;
     private Switch microphone;
     private Spinner duration;
-    private Button start, stop, chooseFolder, usePhone, battery;
+    private Button start, stop, chooseFolder, usePhone, battery, reset;
     private TextView destination, batteryState;
     private String folderUri;
     private String folderLabel;
     private TextView status;
     private RecorderService service;
     private boolean bound, visible, pending;
+    private long connectSince;
+    private String uiError;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final Runnable refresh=new Runnable(){
         public void run(){render();if(visible)handler.postDelayed(this,400);}
@@ -31,15 +33,18 @@ public class MainActivity extends ComponentActivity {
     private final ServiceConnection connection=new ServiceConnection(){
         @Override public void onServiceConnected(ComponentName name,IBinder binder){
             service=((RecorderService.LocalBinder)binder).service();
+            connectSince=0;uiError=null;
             if(visible)service.attach(preview.getSurfaceProvider());
             render();
         }
-        @Override public void onServiceDisconnected(ComponentName name){service=null;pending=false;render();}
+        @Override public void onServiceDisconnected(ComponentName name){service=null;pending=false;connectSince=SystemClock.elapsedRealtime();render();}
+        @Override public void onBindingDied(ComponentName name){service=null;pending=false;connectSince=0;render();}
+        @Override public void onNullBinding(ComponentName name){service=null;pending=false;connectSince=0;render();}
     };
     private final androidx.activity.result.ActivityResultLauncher<String> cameraPermission=
         registerForActivityResult(new ActivityResultContracts.RequestPermission(),granted->{
-            if(granted&&visible)connect();
-            else if(!granted)status.setText("Autorisation caméra nécessaire.");
+            if(granted&&visible){uiError=null;connect();}
+            else if(!granted){uiError="Autorisation caméra nécessaire.";render();}
         });
     private final androidx.activity.result.ActivityResultLauncher<String> audioPermission=
         registerForActivityResult(new ActivityResultContracts.RequestPermission(),granted->{
@@ -90,7 +95,7 @@ public class MainActivity extends ComponentActivity {
         int pad=(int)(16*getResources().getDisplayMetrics().density);
         root.setPadding(pad,pad,pad,pad);
         TextView title=new TextView(this);title.setText("DVR Live");title.setTextSize(26);root.addView(title);
-        preview=new PreviewView(this);root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
+        preview=new PreviewView(this);preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
         microphone=new Switch(this);microphone.setText("Enregistrer le son");root.addView(microphone);
         TextView label=new TextView(this);label.setText("Durée maximale");root.addView(label);
         duration=new Spinner(this);String[] hours=new String[23];
@@ -100,6 +105,8 @@ public class MainActivity extends ComponentActivity {
         start=new Button(this);start.setText("Démarrer");start.setEnabled(false);root.addView(start);
         stop=new Button(this);stop.setText("Arrêter");stop.setEnabled(false);root.addView(stop);
         status=new TextView(this);status.setText("Initialisation de la caméra…");root.addView(status);
+        reset=new Button(this);reset.setText("Réinitialiser la caméra");root.addView(reset);
+        reset.setOnClickListener(v->resetCamera());
         destination=new TextView(this);root.addView(destination);
         folderUri=getSharedPreferences("dvr",MODE_PRIVATE).getString("folder",null);
         folderLabel=getSharedPreferences("dvr",MODE_PRIVATE).getString("folderLabel","");
@@ -128,7 +135,22 @@ public class MainActivity extends ComponentActivity {
         handler.post(refresh);
     }
     private void connect(){
-        if(!bound)bound=bindService(new Intent(this,RecorderService.class),connection,BIND_AUTO_CREATE);
+        if(!bound){
+            connectSince=SystemClock.elapsedRealtime();
+            try{bound=bindService(new Intent(this,RecorderService.class),connection,BIND_AUTO_CREATE);}
+            catch(RuntimeException e){uiError="Connexion impossible : "+e.getClass().getSimpleName();bound=false;}
+            if(!bound)connectSince=0;
+        }
+    }
+    private void resetCamera(){
+        if(pending || (service!=null&&service.busy()))return;
+        uiError=null;
+        if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+            cameraPermission.launch(Manifest.permission.CAMERA);return;
+        }
+        if(service!=null){service.resetCamera();render();return;}
+        if(bound){try{unbindService(connection);}catch(IllegalArgumentException ignored){}bound=false;}
+        connect();render();
     }
     private void checkNotification(){
         if(Build.VERSION.SDK_INT>=33&&ContextCompat.checkSelfPermission(this,Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
@@ -153,7 +175,12 @@ public class MainActivity extends ComponentActivity {
         usePhone.setEnabled(!busy);chooseFolder.setEnabled(!busy);battery.setEnabled(!busy);
         PowerManager pm=getSystemService(PowerManager.class);
         batteryState.setText(pm.isIgnoringBatteryOptimizations(getPackageName())?"Batterie : optimisation désactivée":"Batterie : optimisation active (peut interrompre la vidéo)");
-        if(service==null){start.setEnabled(false);stop.setEnabled(false);status.setText("Connexion à la caméra…");return;}
+        reset.setEnabled(!busy);
+        if(service==null){
+            start.setEnabled(false);stop.setEnabled(false);microphone.setEnabled(!busy);duration.setEnabled(!busy);
+            boolean waiting=connectSince!=0&&SystemClock.elapsedRealtime()-connectSince<10_000;
+            status.setText(uiError!=null?uiError:ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED?"Autorisez la caméra puis appuyez sur Réinitialiser.":waiting?"Connexion à la caméra…":"Connexion indisponible. Appuyez sur Réinitialiser la caméra.");return;
+        }
         boolean retry=service.canRetry();
         start.setText(retry?"Relancer la caméra":"Démarrer");
         start.setEnabled(!busy&&(service.ready()||retry));
@@ -166,7 +193,7 @@ public class MainActivity extends ComponentActivity {
         visible=false;handler.removeCallbacks(refresh);
         if(service!=null)service.detach();
         if(bound){unbindService(connection);bound=false;}
-        service=null;pending=false;
+        service=null;pending=false;connectSince=0;
         super.onStop();
     }
 }
