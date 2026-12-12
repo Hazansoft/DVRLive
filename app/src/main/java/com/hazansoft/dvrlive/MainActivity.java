@@ -15,7 +15,7 @@ import androidx.core.content.ContextCompat;
 
 public class MainActivity extends ComponentActivity {
     private PreviewView preview;
-    private Switch microphone;
+    private Switch microphone, lockMode;
     private Spinner duration;
     private Button start, stop, chooseFolder, usePhone, battery, reset;
     private TextView destination, batteryState;
@@ -28,7 +28,7 @@ public class MainActivity extends ComponentActivity {
     private String uiError;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final Runnable refresh=new Runnable(){
-        public void run(){render();if(visible)handler.postDelayed(this,400);}
+        public void run(){render();if(visible)handler.postDelayed(this,1000);}
     };
     private final ServiceConnection connection=new ServiceConnection(){
         @Override public void onServiceConnected(ComponentName name,IBinder binder){
@@ -97,6 +97,7 @@ public class MainActivity extends ComponentActivity {
         TextView title=new TextView(this);title.setText("DVR Live");title.setTextSize(26);root.addView(title);
         preview=new PreviewView(this);preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
         microphone=new Switch(this);microphone.setText("Enregistrer le son");root.addView(microphone);
+        lockMode=new Switch(this);lockMode.setText("Mode écran verrouillé (sans aperçu pendant la vidéo)");lockMode.setChecked(true);root.addView(lockMode);
         TextView label=new TextView(this);label.setText("Durée maximale");root.addView(label);
         duration=new Spinner(this);String[] hours=new String[23];
         for(int i=0;i<23;i++)hours[i]=(i+2)+" h";
@@ -118,7 +119,15 @@ public class MainActivity extends ComponentActivity {
         usePhone.setOnClickListener(v->{folderUri=null;folderLabel="";getSharedPreferences("dvr",MODE_PRIVATE).edit().remove("folder").remove("folderLabel").apply();render();});
         chooseFolder.setOnClickListener(v->selectFolder());
         battery.setOnClickListener(v->batterySettings());
+        Button diagnostic=new Button(this);diagnostic.setText("Diagnostic du blocage");root.addView(diagnostic);
+        diagnostic.setOnClickListener(v->{
+            String report=FreezeMonitor.read(this);
+            new android.app.AlertDialog.Builder(this).setTitle("Diagnostic DVR Live").setMessage(report)
+                .setPositiveButton("Copier",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DVR Live",report)))
+                .setNegativeButton("Fermer",null).show();
+        });
         setContentView(root);
+        FreezeMonitor.start(getApplicationContext());
         start.setOnClickListener(v->{
             if(service!=null&&service.canRetry()){service.retryCamera();render();return;}
             if(microphone.isChecked()&&ContextCompat.checkSelfPermission(this,Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
@@ -162,7 +171,7 @@ public class MainActivity extends ComponentActivity {
         try{
             pending=true;
             Intent intent=new Intent(this,RecorderService.class).setAction(RecorderService.START)
-                .putExtra("audio",microphone.isChecked()).putExtra("hours",duration.getSelectedItemPosition()+2)
+                .putExtra("audio",microphone.isChecked()).putExtra("lockMode",lockMode.isChecked()).putExtra("hours",duration.getSelectedItemPosition()+2)
                 .putExtra("folder",folderUri).putExtra("folderLabel",folderLabel);
             ContextCompat.startForegroundService(this,intent);
             handler.postDelayed(()->{pending=false;if(visible)render();},1500);
@@ -175,7 +184,7 @@ public class MainActivity extends ComponentActivity {
         usePhone.setEnabled(!busy);chooseFolder.setEnabled(!busy);battery.setEnabled(!busy);
         PowerManager pm=getSystemService(PowerManager.class);
         batteryState.setText(pm.isIgnoringBatteryOptimizations(getPackageName())?"Batterie : optimisation désactivée":"Batterie : optimisation active (peut interrompre la vidéo)");
-        reset.setEnabled(!busy);
+        reset.setEnabled(!busy);lockMode.setEnabled(!busy);
         if(service==null){
             start.setEnabled(false);stop.setEnabled(false);microphone.setEnabled(!busy);duration.setEnabled(!busy);
             boolean waiting=connectSince!=0&&SystemClock.elapsedRealtime()-connectSince<10_000;
@@ -188,6 +197,7 @@ public class MainActivity extends ComponentActivity {
         stop.setEnabled(service.busy()&&!service.isStopping());
         microphone.setEnabled(!busy);duration.setEnabled(!busy);
         status.setText(service.status());
+        preview.setVisibility(service.previewSuspended()?android.view.View.INVISIBLE:android.view.View.VISIBLE);
     }
     @Override protected void onStop(){
         visible=false;handler.removeCallbacks(refresh);

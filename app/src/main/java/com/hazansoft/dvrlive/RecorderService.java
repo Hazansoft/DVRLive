@@ -35,7 +35,21 @@ public class RecorderService extends LifecycleService {
     private final Runnable stopTimeout=()->{
         if(active && stopping && !destroyed) recoverCamera("Finalisation trop longue. La dernière vidéo peut être incomplète.");
     };
-    private boolean audio;
+    private boolean audio, lockMode, previewSuspended;
+    private CameraSelector selector;
+    public boolean previewSuspended(){return previewSuspended;}
+    private void suspendPreview(){
+        if(previewSuspended||provider==null||preview==null)return;
+        provider.unbind(preview);
+        previewSuspended=true;
+    }
+    private void restorePreview(){
+        if(!previewSuspended)return;
+        previewSuspended=false;
+        if(provider==null||capture==null||selector==null||surface==null)return;
+        try{preview=new Preview.Builder().build();preview.setSurfaceProvider(surface);provider.bindToLifecycle(this,selector,preview);}
+        catch(RuntimeException e){unbindCamera();initCamera();}
+    }
     private int hours;
     private String folderUri, folderLabel;
     private PowerManager.WakeLock wake;
@@ -56,17 +70,21 @@ public class RecorderService extends LifecycleService {
     private void unbindCamera(){
         try{if(provider!=null){if(preview!=null)provider.unbind(preview);if(capture!=null)provider.unbind(capture);}}
         catch(RuntimeException ignored){}
-        preview=null;capture=null;
+        preview=null;capture=null;previewSuspended=false;
     }
     public String status(){return status;}
     public void attach(Preview.SurfaceProvider s){
         surface=s;
-        if(preview!=null) preview.setSurfaceProvider(s);
+        if(previewSuspended && !active){restorePreview();}
+        else if(!previewSuspended && preview!=null){
+            preview.setSurfaceProvider(s);
+            if(provider!=null&&selector!=null&&!provider.isBound(preview)){try{provider.bindToLifecycle(this,selector,preview);}catch(RuntimeException e){status="Aperçu indisponible : "+e.getClass().getSimpleName();}}
+        }
         initCamera();
     }
     public void detach(){
         surface=null;
-        if(preview!=null) preview.setSurfaceProvider(null);
+        if(preview!=null&&!previewSuspended) preview.setSurfaceProvider(null);
     }
     private void initCamera(){
         if(capture!=null || loading || destroyed) return;
@@ -89,7 +107,7 @@ public class RecorderService extends LifecycleService {
                 preview.setSurfaceProvider(surface);
                 Recorder recorder=new Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build();
                 capture=VideoCapture.withOutput(recorder);
-                CameraSelector selector=provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)?CameraSelector.DEFAULT_BACK_CAMERA:CameraSelector.DEFAULT_FRONT_CAMERA;
+                selector=provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)?CameraSelector.DEFAULT_BACK_CAMERA:CameraSelector.DEFAULT_FRONT_CAMERA;
                 Camera camera=provider.bindToLifecycle(this,selector,preview,capture);
                 camera.getCameraInfo().getCameraState().observe(this,state->{
                     if(destroyed||attempt!=cameraAttempt||active)return;
@@ -113,6 +131,7 @@ public class RecorderService extends LifecycleService {
         }
         if(!START.equals(intent.getAction()) || active) return START_NOT_STICKY;
         audio=intent.getBooleanExtra("audio",false);
+        lockMode=intent.getBooleanExtra("lockMode",true);
         folderUri=intent.getStringExtra("folder");
         folderLabel=intent.getStringExtra("folderLabel");
         hours=Math.max(2,Math.min(24,intent.getIntExtra("hours",2)));
@@ -147,9 +166,11 @@ public class RecorderService extends LifecycleService {
     }
     private void begin(){
         if(!active || stopping || recording!=null) return;
+        FreezeMonitor.phase="Préparation vidéo";
         ParcelFileDescriptor fd=null;
         Uri created=null;
         try{
+            if(lockMode)suspendPreview();
             String filename="DVR_"+new SimpleDateFormat("yyyyMMdd_HHmmss_SSS",Locale.US).format(new Date())+".mp4";
             ContentValues values=new ContentValues();
             values.put(MediaStore.Video.Media.DISPLAY_NAME,filename);
@@ -176,7 +197,7 @@ public class RecorderService extends LifecycleService {
             final long currentSession=sessionId;
             recording=pending.start(ContextCompat.getMainExecutor(this),event->{
                 if(destroyed || currentSession!=sessionId) return;
-                if(event instanceof VideoRecordEvent.Start){if(!stopping) status="Enregistrement en cours…";}
+                if(event instanceof VideoRecordEvent.Start){FreezeMonitor.phase="Enregistrement actif";if(!stopping) status="Enregistrement en cours…";}
                 else if(event instanceof VideoRecordEvent.Status && !stopping){
                     long s=TimeUnit.NANOSECONDS.toSeconds(event.getRecordingStats().getRecordedDurationNanos());
                     status=String.format(Locale.US,"Enregistrement : %02d:%02d:%02d",s/3600,(s/60)%60,s%60);
@@ -195,7 +216,7 @@ public class RecorderService extends LifecycleService {
     public void requestStop(){
         if(!active){stopSelf();return;}
         if(stopping) return;
-        stopping=true;status="Finalisation de la vidéo…";
+        stopping=true;FreezeMonitor.phase="Finalisation";status="Finalisation de la vidéo…";
         if(recording==null){finishSession("Enregistrement annulé.");return;}
         mainHandler.removeCallbacks(stopTimeout);
         mainHandler.postDelayed(stopTimeout,20_000);
@@ -213,7 +234,7 @@ public class RecorderService extends LifecycleService {
                 if(capture!=null)provider.unbind(capture);
             }
         }catch(RuntimeException ignored){}
-        capture=null;preview=null;
+        capture=null;preview=null;previewSuspended=false;
         recoveryNotice=message;
         finishSession(message);
         if(surface!=null && !destroyed)initCamera();
@@ -221,7 +242,8 @@ public class RecorderService extends LifecycleService {
     private void releaseWake(){if(wake!=null){if(wake.isHeld())wake.release();wake=null;}}
     private void finishSession(String message){
         mainHandler.removeCallbacks(stopTimeout);
-        active=false;stopping=false;status=message;
+        active=false;stopping=false;status=message;FreezeMonitor.phase="Repos";
+        restorePreview();
         releaseWake();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }
     @Override public void onDestroy(){
