@@ -5,6 +5,8 @@ import android.content.*;
 import android.content.pm.ServiceInfo;
 import android.os.*;
 import android.provider.MediaStore;
+import android.provider.DocumentsContract;
+import android.net.Uri;
 import androidx.camera.core.*;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.video.*;
@@ -28,6 +30,7 @@ public class RecorderService extends LifecycleService {
     private boolean loading, active, stopping, destroyed;
     private boolean audio;
     private int hours;
+    private String folderUri, folderLabel;
     private PowerManager.WakeLock wake;
     private String status="Initialisation de la caméra…";
 
@@ -74,6 +77,8 @@ public class RecorderService extends LifecycleService {
         }
         if(!START.equals(intent.getAction()) || active) return START_NOT_STICKY;
         audio=intent.getBooleanExtra("audio",false);
+        folderUri=intent.getStringExtra("folder");
+        folderLabel=intent.getStringExtra("folderLabel");
         hours=Math.max(2,Math.min(24,intent.getIntExtra("hours",2)));
         active=true; stopping=false; status="Démarrage de l’enregistrement…";
         try{
@@ -106,14 +111,31 @@ public class RecorderService extends LifecycleService {
     }
     private void begin(){
         if(!active || stopping || recording!=null) return;
+        ParcelFileDescriptor fd=null;
+        Uri created=null;
         try{
+            String filename="DVR_"+new SimpleDateFormat("yyyyMMdd_HHmmss_SSS",Locale.US).format(new Date())+".mp4";
             ContentValues values=new ContentValues();
-            values.put(MediaStore.Video.Media.DISPLAY_NAME,"DVR_"+new SimpleDateFormat("yyyyMMdd_HHmmss",Locale.US).format(new Date())+".mp4");
+            values.put(MediaStore.Video.Media.DISPLAY_NAME,filename);
             values.put(MediaStore.Video.Media.MIME_TYPE,"video/mp4");
             values.put(MediaStore.Video.Media.RELATIVE_PATH,Environment.DIRECTORY_MOVIES+"/DVRLive");
-            MediaStoreOutputOptions options=new MediaStoreOutputOptions.Builder(getContentResolver(),MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-                .setContentValues(values).setDurationLimitMillis(TimeUnit.HOURS.toMillis(hours)).build();
-            PendingRecording pending=capture.getOutput().prepareRecording(this,options);
+            long limit=TimeUnit.HOURS.toMillis(hours);
+            PendingRecording pending;
+            if(folderUri==null){
+                MediaStoreOutputOptions options=new MediaStoreOutputOptions.Builder(getContentResolver(),MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                    .setContentValues(values).setDurationLimitMillis(limit).build();
+                pending=capture.getOutput().prepareRecording(this,options);
+            }else{
+                Uri tree=Uri.parse(folderUri);
+                if(!"com.android.externalstorage.documents".equals(tree.getAuthority()))throw new SecurityException();
+                Uri parent=DocumentsContract.buildDocumentUriUsingTree(tree,DocumentsContract.getTreeDocumentId(tree));
+                created=DocumentsContract.createDocument(getContentResolver(),parent,"video/mp4",filename);
+                if(created==null)throw new java.io.IOException("Dossier inaccessible");
+                fd=getContentResolver().openFileDescriptor(created,"rw");
+                if(fd==null)throw new java.io.IOException("Fichier inaccessible");
+                FileDescriptorOutputOptions options=new FileDescriptorOutputOptions.Builder(fd).setDurationLimitMillis(limit).build();
+                pending=capture.getOutput().prepareRecording(this,options);
+            }
             if(audio) pending=pending.withAudioEnabled();
             recording=pending.start(ContextCompat.getMainExecutor(this),event->{
                 if(destroyed) return;
@@ -125,10 +147,13 @@ public class RecorderService extends LifecycleService {
                     VideoRecordEvent.Finalize f=(VideoRecordEvent.Finalize)event;
                     recording=null;
                     finishSession(!f.hasError()||f.getError()==VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
-                      ?"Vidéo enregistrée dans Films/DVRLive.":"Enregistrement interrompu (code "+f.getError()+"). Vérifiez la galerie.");
+                      ?"Vidéo enregistrée : "+(folderUri==null?"Films/DVRLive":folderLabel):"Enregistrement interrompu (code "+f.getError()+"). Vérifiez le dossier choisi.");
                 }
             });
-        }catch(Exception e){finishSession("Enregistrement impossible : "+e.getClass().getSimpleName());}
+        }catch(Exception e){
+            if(created!=null){try{DocumentsContract.deleteDocument(getContentResolver(),created);}catch(Exception ignored){}}
+            finishSession(folderUri==null?"Enregistrement impossible : "+e.getClass().getSimpleName():"Impossible d’écrire dans le dossier choisi. Vérifiez la carte SD et les autorisations.");
+        }finally{if(fd!=null){try{fd.close();}catch(java.io.IOException ignored){}}}
     }
     public void requestStop(){
         if(!active){stopSelf();return;}
