@@ -6,8 +6,8 @@ android {
         applicationId 'com.hazansoft.dvrlive'
         minSdk 29
         targetSdk 35
-        versionCode 6
-        versionName '0.3.3'
+        versionCode 7
+        versionName '0.4.0-alpha1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -15,6 +15,7 @@ android {
     }
 }
 dependencies {
+    implementation 'com.github.pedroSG94.RootEncoder:library:2.5.9'
     implementation 'androidx.lifecycle:lifecycle-service:2.8.7'
     implementation 'androidx.activity:activity:1.9.3'
     implementation 'androidx.camera:camera-core:1.4.2'

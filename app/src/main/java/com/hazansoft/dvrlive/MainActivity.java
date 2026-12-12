@@ -17,7 +17,7 @@ public class MainActivity extends ComponentActivity {
     private PreviewView preview;
     private Switch microphone, lockMode;
     private Spinner duration;
-    private Button start, stop, chooseFolder, usePhone, battery, reset;
+    private Button start, stop, chooseFolder, usePhone, battery, reset, live;
     private TextView destination, batteryState;
     private String folderUri;
     private String folderLabel;
@@ -126,6 +126,12 @@ public class MainActivity extends ComponentActivity {
                 .setPositiveButton("Copier",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DVR Live",report)))
                 .setNegativeButton("Fermer",null).show();
         });
+        live=new Button(this);live.setText("Diffusion Live (test)");live.setEnabled(false);root.addView(live);
+        live.setOnClickListener(v->{
+            if(!pending && service!=null && !service.busy()){
+                startActivity(new Intent(this,LiveActivity.class));
+            }
+        });
         setContentView(root);
         FreezeMonitor.start(getApplicationContext());
         start.setOnClickListener(v->{
@@ -180,6 +186,7 @@ public class MainActivity extends ComponentActivity {
     }
     private void render(){
         boolean busy=(service!=null&&service.busy())||pending;
+        live.setEnabled(!busy && service!=null && service.ready());
         destination.setText("Stockage : "+(folderUri==null?"Téléphone / Films / DVRLive":folderLabel));
         usePhone.setEnabled(!busy);chooseFolder.setEnabled(!busy);battery.setEnabled(!busy);
         PowerManager pm=getSystemService(PowerManager.class);
