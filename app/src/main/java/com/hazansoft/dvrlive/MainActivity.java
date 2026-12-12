@@ -4,6 +4,9 @@ import android.Manifest;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.os.*;
+import android.net.Uri;
+import android.provider.Settings;
+import android.provider.DocumentsContract;
 import android.widget.*;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -14,7 +17,10 @@ public class MainActivity extends ComponentActivity {
     private PreviewView preview;
     private Switch microphone;
     private Spinner duration;
-    private Button start, stop;
+    private Button start, stop, chooseFolder, usePhone, battery;
+    private TextView destination, batteryState;
+    private String folderUri;
+    private String folderLabel;
     private TextView status;
     private RecorderService service;
     private boolean bound, visible, pending;
@@ -46,6 +52,37 @@ public class MainActivity extends ComponentActivity {
             else status.setText("Autorisez les notifications pour afficher l’enregistrement actif.");
         });
 
+    private final androidx.activity.result.ActivityResultLauncher<Intent> folderPicker=
+        registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),result->{
+            Intent data=result.getData();
+            if(result.getResultCode()!=RESULT_OK||data==null||data.getData()==null)return;
+            Uri uri=data.getData();
+            try{
+                if(!"com.android.externalstorage.documents".equals(uri.getAuthority()))
+                    throw new IllegalArgumentException("Choisissez un dossier local.");
+                int flags=data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                if((flags&Intent.FLAG_GRANT_WRITE_URI_PERMISSION)==0)throw new SecurityException();
+                getContentResolver().takePersistableUriPermission(uri,flags);
+                String id=DocumentsContract.getTreeDocumentId(uri);
+                int colon=id.indexOf(':');
+                String volume=colon<0?id:id.substring(0,colon);
+                String relative=colon<0?"":id.substring(colon+1);
+                folderUri=uri.toString();
+                folderLabel=("primary".equalsIgnoreCase(volume)?"Téléphone":"Carte SD / volume externe")+" : "+relative;
+                getSharedPreferences("dvr",MODE_PRIVATE).edit().putString("folder",folderUri).putString("folderLabel",folderLabel).apply();
+                render();
+            }catch(Exception e){Toast.makeText(this,"Dossier non accessible. Choisissez un dossier local autorisé.",Toast.LENGTH_LONG).show();}
+        });
+    private void selectFolder(){
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        try{folderPicker.launch(intent);}catch(Exception e){Toast.makeText(this,"Sélecteur de dossiers indisponible.",Toast.LENGTH_LONG).show();}
+    }
+    private void batterySettings(){
+        try{startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));}
+        catch(Exception e){startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}
+    }
+
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
         LinearLayout root=new LinearLayout(this);
@@ -63,6 +100,17 @@ public class MainActivity extends ComponentActivity {
         start=new Button(this);start.setText("Démarrer");start.setEnabled(false);root.addView(start);
         stop=new Button(this);stop.setText("Arrêter");stop.setEnabled(false);root.addView(stop);
         status=new TextView(this);status.setText("Initialisation de la caméra…");root.addView(status);
+        destination=new TextView(this);root.addView(destination);
+        folderUri=getSharedPreferences("dvr",MODE_PRIVATE).getString("folder",null);
+        folderLabel=getSharedPreferences("dvr",MODE_PRIVATE).getString("folderLabel","");
+        LinearLayout storageRow=new LinearLayout(this);
+        usePhone=new Button(this);usePhone.setText("Téléphone");storageRow.addView(usePhone,new LinearLayout.LayoutParams(0,-2,1));
+        chooseFolder=new Button(this);chooseFolder.setText("Dossier / SD");storageRow.addView(chooseFolder,new LinearLayout.LayoutParams(0,-2,1));root.addView(storageRow);
+        batteryState=new TextView(this);root.addView(batteryState);
+        battery=new Button(this);battery.setText("Réglages batterie");root.addView(battery);
+        usePhone.setOnClickListener(v->{folderUri=null;folderLabel="";getSharedPreferences("dvr",MODE_PRIVATE).edit().remove("folder").remove("folderLabel").apply();render();});
+        chooseFolder.setOnClickListener(v->selectFolder());
+        battery.setOnClickListener(v->batterySettings());
         setContentView(root);
         start.setOnClickListener(v->{
             if(microphone.isChecked()&&ContextCompat.checkSelfPermission(this,Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
@@ -91,15 +139,20 @@ public class MainActivity extends ComponentActivity {
         try{
             pending=true;
             Intent intent=new Intent(this,RecorderService.class).setAction(RecorderService.START)
-                .putExtra("audio",microphone.isChecked()).putExtra("hours",duration.getSelectedItemPosition()+2);
+                .putExtra("audio",microphone.isChecked()).putExtra("hours",duration.getSelectedItemPosition()+2)
+                .putExtra("folder",folderUri).putExtra("folderLabel",folderLabel);
             ContextCompat.startForegroundService(this,intent);
             handler.postDelayed(()->{pending=false;if(visible)render();},1500);
             render();
         }catch(Exception e){pending=false;status.setText("Impossible de démarrer : "+e.getClass().getSimpleName());}
     }
     private void render(){
+        boolean busy=(service!=null&&service.busy())||pending;
+        destination.setText("Stockage : "+(folderUri==null?"Téléphone / Films / DVRLive":folderLabel));
+        usePhone.setEnabled(!busy);chooseFolder.setEnabled(!busy);battery.setEnabled(!busy);
+        PowerManager pm=getSystemService(PowerManager.class);
+        batteryState.setText(pm.isIgnoringBatteryOptimizations(getPackageName())?"Batterie : optimisation désactivée":"Batterie : optimisation active (peut interrompre la vidéo)");
         if(service==null){start.setEnabled(false);stop.setEnabled(false);return;}
-        boolean busy=service.busy()||pending;
         start.setEnabled(!busy&&service.ready());stop.setEnabled(service.busy());
         microphone.setEnabled(!busy);duration.setEnabled(!busy);
         status.setText(service.status());
