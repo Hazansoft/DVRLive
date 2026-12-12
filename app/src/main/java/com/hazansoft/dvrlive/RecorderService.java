@@ -1,0 +1,151 @@
+package com.hazansoft.dvrlive;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.ServiceInfo;
+import android.os.*;
+import android.provider.MediaStore;
+import androidx.camera.core.*;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.video.*;
+import androidx.core.content.ContextCompat;
+import androidx.lifecycle.LifecycleService;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+
+public class RecorderService extends LifecycleService {
+    public static final String START="com.hazansoft.dvrlive.START", STOP="com.hazansoft.dvrlive.STOP";
+    private static final String CHANNEL="recording";
+    private static final int NOTIFICATION=42;
+    private final IBinder binder=new LocalBinder();
+    public class LocalBinder extends Binder { public RecorderService service(){return RecorderService.this;} }
+    private ProcessCameraProvider provider;
+    private Preview preview;
+    private Preview.SurfaceProvider surface;
+    private VideoCapture<Recorder> capture;
+    private Recording recording;
+    private boolean loading, active, stopping, destroyed;
+    private boolean audio;
+    private int hours;
+    private PowerManager.WakeLock wake;
+    private String status="Initialisation de la caméra…";
+
+    @Override public IBinder onBind(Intent intent){super.onBind(intent); return binder;}
+    public boolean busy(){return active;}
+    public boolean ready(){return capture!=null && !active;}
+    public String status(){return status;}
+    public void attach(Preview.SurfaceProvider s){
+        surface=s;
+        if(preview!=null) preview.setSurfaceProvider(s);
+        initCamera();
+    }
+    public void detach(){
+        surface=null;
+        if(preview!=null) preview.setSurfaceProvider(null);
+    }
+    private void initCamera(){
+        if(capture!=null || loading || destroyed) return;
+        loading=true;
+        var future=ProcessCameraProvider.getInstance(this);
+        future.addListener(()->{
+            loading=false;
+            if(destroyed) return;
+            try{
+                provider=future.get();
+                preview=new Preview.Builder().build();
+                preview.setSurfaceProvider(surface);
+                Recorder recorder=new Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build();
+                capture=VideoCapture.withOutput(recorder);
+                CameraSelector selector=provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)?CameraSelector.DEFAULT_BACK_CAMERA:CameraSelector.DEFAULT_FRONT_CAMERA;
+                provider.bindToLifecycle(this,selector,preview,capture);
+                if(active) begin(); else status="Caméra prête.";
+            }catch(Exception e){
+                capture=null; status="Caméra indisponible : "+e.getClass().getSimpleName();
+                if(active) finishSession(status);
+            }
+        },ContextCompat.getMainExecutor(this));
+    }
+    @Override public int onStartCommand(Intent intent,int flags,int startId){
+        super.onStartCommand(intent,flags,startId);
+        if(intent==null){stopSelf();return START_NOT_STICKY;}
+        if(STOP.equals(intent.getAction())){
+            requestStop(); return START_NOT_STICKY;
+        }
+        if(!START.equals(intent.getAction()) || active) return START_NOT_STICKY;
+        audio=intent.getBooleanExtra("audio",false);
+        hours=Math.max(2,Math.min(24,intent.getIntExtra("hours",2)));
+        active=true; stopping=false; status="Démarrage de l’enregistrement…";
+        try{
+            NotificationManager manager=getSystemService(NotificationManager.class);
+            manager.createNotificationChannel(new NotificationChannel(CHANNEL,"Enregistrement DVR Live",NotificationManager.IMPORTANCE_LOW));
+            Notification n=notification();
+            if(Build.VERSION.SDK_INT>=30){
+                int type=ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                if(audio) type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(NOTIFICATION,n,type);
+            }else startForeground(NOTIFICATION,n);
+            PowerManager pm=getSystemService(PowerManager.class);
+            wake=pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DVRLive:Recording");
+            wake.acquire(TimeUnit.HOURS.toMillis(hours)+TimeUnit.MINUTES.toMillis(5));
+            if(capture!=null) begin(); else initCamera();
+        }catch(Exception e){finishSession("Démarrage impossible : "+e.getClass().getSimpleName());}
+        return START_NOT_STICKY;
+    }
+    private Notification notification(){
+        int flags=PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent open=PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),flags);
+        PendingIntent stop=PendingIntent.getService(this,2,new Intent(this,RecorderService.class).setAction(STOP),flags);
+        Notification.Builder b=new Notification.Builder(this,CHANNEL)
+          .setSmallIcon(android.R.drawable.presence_video_online).setContentTitle("DVR Live — caméra active")
+          .setContentText(audio?"Enregistrement vidéo et audio":"Enregistrement vidéo sans audio")
+          .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+          .addAction(android.R.drawable.ic_media_pause,"Arrêter",stop);
+        if(Build.VERSION.SDK_INT>=31)b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        return b.build();
+    }
+    private void begin(){
+        if(!active || stopping || recording!=null) return;
+        try{
+            ContentValues values=new ContentValues();
+            values.put(MediaStore.Video.Media.DISPLAY_NAME,"DVR_"+new SimpleDateFormat("yyyyMMdd_HHmmss",Locale.US).format(new Date())+".mp4");
+            values.put(MediaStore.Video.Media.MIME_TYPE,"video/mp4");
+            values.put(MediaStore.Video.Media.RELATIVE_PATH,Environment.DIRECTORY_MOVIES+"/DVRLive");
+            MediaStoreOutputOptions options=new MediaStoreOutputOptions.Builder(getContentResolver(),MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                .setContentValues(values).setDurationLimitMillis(TimeUnit.HOURS.toMillis(hours)).build();
+            PendingRecording pending=capture.getOutput().prepareRecording(this,options);
+            if(audio) pending=pending.withAudioEnabled();
+            recording=pending.start(ContextCompat.getMainExecutor(this),event->{
+                if(destroyed) return;
+                if(event instanceof VideoRecordEvent.Start){if(!stopping) status="Enregistrement en cours…";}
+                else if(event instanceof VideoRecordEvent.Status && !stopping){
+                    long s=TimeUnit.NANOSECONDS.toSeconds(event.getRecordingStats().getRecordedDurationNanos());
+                    status=String.format(Locale.US,"Enregistrement : %02d:%02d:%02d",s/3600,(s/60)%60,s%60);
+                }else if(event instanceof VideoRecordEvent.Finalize){
+                    VideoRecordEvent.Finalize f=(VideoRecordEvent.Finalize)event;
+                    recording=null;
+                    finishSession(!f.hasError()||f.getError()==VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
+                      ?"Vidéo enregistrée dans Films/DVRLive.":"Enregistrement interrompu (code "+f.getError()+"). Vérifiez la galerie.");
+                }
+            });
+        }catch(Exception e){finishSession("Enregistrement impossible : "+e.getClass().getSimpleName());}
+    }
+    public void requestStop(){
+        if(!active){stopSelf();return;}
+        if(stopping) return;
+        stopping=true;status="Finalisation de la vidéo…";
+        if(recording!=null) recording.stop(); else finishSession("Enregistrement annulé.");
+    }
+    private void releaseWake(){if(wake!=null){if(wake.isHeld())wake.release();wake=null;}}
+    private void finishSession(String message){
+        active=false;stopping=false;status=message;
+        releaseWake();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
+    }
+    @Override public void onDestroy(){
+        destroyed=true;
+        if(recording!=null){recording.stop();recording=null;}
+        releaseWake();
+        if(provider!=null){if(preview!=null)provider.unbind(preview);if(capture!=null)provider.unbind(capture);}
+        super.onDestroy();
+    }
+}
