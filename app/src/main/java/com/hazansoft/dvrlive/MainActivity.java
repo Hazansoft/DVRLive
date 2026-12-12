@@ -113,11 +113,12 @@ public class MainActivity extends ComponentActivity {
         battery.setOnClickListener(v->batterySettings());
         setContentView(root);
         start.setOnClickListener(v->{
+            if(service!=null&&service.canRetry()){service.retryCamera();render();return;}
             if(microphone.isChecked()&&ContextCompat.checkSelfPermission(this,Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
                 audioPermission.launch(Manifest.permission.RECORD_AUDIO);
             else checkNotification();
         });
-        stop.setOnClickListener(v->{if(service!=null)service.requestStop();});
+        stop.setOnClickListener(v->{if(service!=null){service.requestStop();render();}});
         if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
             cameraPermission.launch(Manifest.permission.CAMERA);
     }
@@ -152,8 +153,12 @@ public class MainActivity extends ComponentActivity {
         usePhone.setEnabled(!busy);chooseFolder.setEnabled(!busy);battery.setEnabled(!busy);
         PowerManager pm=getSystemService(PowerManager.class);
         batteryState.setText(pm.isIgnoringBatteryOptimizations(getPackageName())?"Batterie : optimisation désactivée":"Batterie : optimisation active (peut interrompre la vidéo)");
-        if(service==null){start.setEnabled(false);stop.setEnabled(false);return;}
-        start.setEnabled(!busy&&service.ready());stop.setEnabled(service.busy());
+        if(service==null){start.setEnabled(false);stop.setEnabled(false);status.setText("Connexion à la caméra…");return;}
+        boolean retry=service.canRetry();
+        start.setText(retry?"Relancer la caméra":"Démarrer");
+        start.setEnabled(!busy&&(service.ready()||retry));
+        stop.setText(service.isStopping()?"Finalisation…":"Arrêter");
+        stop.setEnabled(service.busy()&&!service.isStopping());
         microphone.setEnabled(!busy);duration.setEnabled(!busy);
         status.setText(service.status());
     }

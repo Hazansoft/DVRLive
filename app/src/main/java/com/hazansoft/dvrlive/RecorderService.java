@@ -28,6 +28,12 @@ public class RecorderService extends LifecycleService {
     private VideoCapture<Recorder> capture;
     private Recording recording;
     private boolean loading, active, stopping, destroyed;
+    private final Handler mainHandler=new Handler(Looper.getMainLooper());
+    private long sessionId;
+    private String recoveryNotice;
+    private final Runnable stopTimeout=()->{
+        if(active && stopping && !destroyed) recoverCamera("Finalisation trop longue. La dernière vidéo peut être incomplète.");
+    };
     private boolean audio;
     private int hours;
     private String folderUri, folderLabel;
@@ -37,6 +43,9 @@ public class RecorderService extends LifecycleService {
     @Override public IBinder onBind(Intent intent){super.onBind(intent); return binder;}
     public boolean busy(){return active;}
     public boolean ready(){return capture!=null && !active;}
+    public boolean isStopping(){return stopping;}
+    public boolean canRetry(){return !active && !loading && !destroyed && capture==null;}
+    public void retryCamera(){if(canRetry()){status="Relance de la caméra…";initCamera();}}
     public String status(){return status;}
     public void attach(Preview.SurfaceProvider s){
         surface=s;
@@ -62,7 +71,10 @@ public class RecorderService extends LifecycleService {
                 capture=VideoCapture.withOutput(recorder);
                 CameraSelector selector=provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)?CameraSelector.DEFAULT_BACK_CAMERA:CameraSelector.DEFAULT_FRONT_CAMERA;
                 provider.bindToLifecycle(this,selector,preview,capture);
-                if(active) begin(); else status="Caméra prête.";
+                if(active) begin(); else {
+                    status=recoveryNotice==null?"Caméra prête.":recoveryNotice+" Caméra prête.";
+                    recoveryNotice=null;
+                }
             }catch(Exception e){
                 capture=null; status="Caméra indisponible : "+e.getClass().getSimpleName();
                 if(active) finishSession(status);
@@ -80,7 +92,7 @@ public class RecorderService extends LifecycleService {
         folderUri=intent.getStringExtra("folder");
         folderLabel=intent.getStringExtra("folderLabel");
         hours=Math.max(2,Math.min(24,intent.getIntExtra("hours",2)));
-        active=true; stopping=false; status="Démarrage de l’enregistrement…";
+        active=true; stopping=false; sessionId++; status="Démarrage de l’enregistrement…";
         try{
             NotificationManager manager=getSystemService(NotificationManager.class);
             manager.createNotificationChannel(new NotificationChannel(CHANNEL,"Enregistrement DVR Live",NotificationManager.IMPORTANCE_LOW));
@@ -137,8 +149,9 @@ public class RecorderService extends LifecycleService {
                 pending=capture.getOutput().prepareRecording(this,options);
             }
             if(audio) pending=pending.withAudioEnabled();
+            final long currentSession=sessionId;
             recording=pending.start(ContextCompat.getMainExecutor(this),event->{
-                if(destroyed) return;
+                if(destroyed || currentSession!=sessionId) return;
                 if(event instanceof VideoRecordEvent.Start){if(!stopping) status="Enregistrement en cours…";}
                 else if(event instanceof VideoRecordEvent.Status && !stopping){
                     long s=TimeUnit.NANOSECONDS.toSeconds(event.getRecordingStats().getRecordedDurationNanos());
@@ -159,16 +172,38 @@ public class RecorderService extends LifecycleService {
         if(!active){stopSelf();return;}
         if(stopping) return;
         stopping=true;status="Finalisation de la vidéo…";
-        if(recording!=null) recording.stop(); else finishSession("Enregistrement annulé.");
+        if(recording==null){finishSession("Enregistrement annulé.");return;}
+        mainHandler.removeCallbacks(stopTimeout);
+        mainHandler.postDelayed(stopTimeout,20_000);
+        try{recording.stop();}
+        catch(RuntimeException e){recoverCamera("Arrêt interrompu. La dernière vidéo peut être incomplète.");}
+    }
+    private void recoverCamera(String message){
+        mainHandler.removeCallbacks(stopTimeout);
+        sessionId++; // Ignore callbacks from the abandoned session.
+        Recording old=recording; recording=null;
+        if(old!=null){try{old.close();}catch(RuntimeException ignored){}}
+        try{
+            if(provider!=null){
+                if(preview!=null)provider.unbind(preview);
+                if(capture!=null)provider.unbind(capture);
+            }
+        }catch(RuntimeException ignored){}
+        capture=null;preview=null;
+        recoveryNotice=message;
+        finishSession(message);
+        if(surface!=null && !destroyed)initCamera();
     }
     private void releaseWake(){if(wake!=null){if(wake.isHeld())wake.release();wake=null;}}
     private void finishSession(String message){
+        mainHandler.removeCallbacks(stopTimeout);
         active=false;stopping=false;status=message;
         releaseWake();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }
     @Override public void onDestroy(){
         destroyed=true;
-        if(recording!=null){recording.stop();recording=null;}
+        mainHandler.removeCallbacks(stopTimeout);
+        if(recording!=null){try{recording.close();}catch(RuntimeException ignored){}recording=null;}
         releaseWake();
         if(provider!=null){if(preview!=null)provider.unbind(preview);if(capture!=null)provider.unbind(capture);}
         super.onDestroy();
